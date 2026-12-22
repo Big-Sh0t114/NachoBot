@@ -29,7 +29,7 @@ dependencies = [
     "torch==2.13.0+cu130",
     "torchaudio==2.11.0+cu130",
     "torchvision==0.28.0+cu130",
-    "transformers==5.14.0",
+    "transformers==5.25.0",
     "uvicorn>=0.53.0",
     "websockets>=12.0,<18.0",
 ]
