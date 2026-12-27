@@ -1568,7 +1568,10 @@ class SnowLumaBridge:
         name = str(data.get("name") or "")
         args = dict(data.get("args") or {})
         group_info = message_base.message_info.group_info
-        action, params = self._map_command(name, args, group_info)
+        mapped = self._map_command(name, args, group_info)
+        if mapped is None:
+            return
+        action, params = mapped
         logger.debug("SnowLuma Core command action start name={} action={} param_keys={}", name or "unknown", action, ",".join(sorted(params)) or "-")
         response = await self.client.call_action(action, params)
         error = self.client.action_error(response)
@@ -1577,7 +1580,9 @@ class SnowLumaBridge:
         else:
             logger.info("SnowLuma Core command action success action={}", action)
 
-    def _map_command(self, name: str, args: dict[str, Any], group_info: GroupInfo | None) -> tuple[str, dict[str, Any]]:
+    def _map_command(
+        self, name: str, args: dict[str, Any], group_info: GroupInfo | None
+    ) -> tuple[str, dict[str, Any]] | None:
         gid = self._to_int(group_info.group_id) if group_info else None
         if name == "GROUP_BAN":
             return "set_group_ban", {"group_id": gid, "user_id": int(args["qq_id"]), "duration": int(args["duration"])}
@@ -1586,8 +1591,15 @@ class SnowLumaBridge:
         if name == "GROUP_KICK":
             return "set_group_kick", {"group_id": gid, "user_id": int(args["qq_id"]), "reject_add_request": False}
         if name == "SEND_POKE":
-            params = {"user_id": int(args["qq_id"])}
+            qq_id = str(args.get("qq_id") or "").strip()
+            if not _QQ_RE.fullmatch(qq_id):
+                logger.warning("SnowLuma Core command rejected name=SEND_POKE reason=invalid_qq_id")
+                return None
+            params = {"user_id": int(qq_id)}
             if group_info is not None:
+                if gid is None or gid < 1:
+                    logger.warning("SnowLuma Core command rejected name=SEND_POKE reason=invalid_group_id")
+                    return None
                 params["group_id"] = gid
             return "send_poke", params
         if name == "DELETE_MSG":

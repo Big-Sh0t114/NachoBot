@@ -110,13 +110,13 @@ class ActivePokeAction(BaseAction):
     action_name = "active_poke"  # 主动戳一戳
     action_description = "主动戳一戳群聊或好友"
     focus_activation_type = ActionActivationType.ALWAYS
-    action_parameters = {"poke_keywords": "请在这里输入你想戳的人所发送的信息内容。"}
+    action_parameters = {"poke_keywords": "私聊留空即可，只戳当前会话对方。群聊填目标发送的原文或 QQ 号。"}
     action_require = [
         "当你想要戳一戳某人时可选择调用",
         "当你想要和某人友好互动时可选择调用",
         "当你想要提醒某人时可选择调用",
         "当你不知道如何回复某人信息时调用",
-        "提示：keywords的内容应该全字匹配。",
+        "群聊中 poke_keywords 的内容应该全字匹配。",
         "比如，当你收到一条消息是“Restim：笨蛋小九揉揉揉揉”时，你想戳Restim，就在poke_keywords里输入“笨蛋小九揉揉揉揉”。错误的输入会导致active执行失败，所以需要严格按照格式来。",
     ]
     associated_types = ["text"]
@@ -149,13 +149,6 @@ class ActivePokeAction(BaseAction):
             **kwargs,
         )
         self.plugin_config = plugin_config or getattr(self, "plugin_config", {}) or {}
-        self.in_group = False
-        try:
-            group = getattr(self.message.message_info, "group_info", None)
-            if group and getattr(group, "group_id", None):
-                self.in_group = True
-        except Exception:
-            self.in_group = False
         # 动态设置 normal_activation_type
         allow_normal = True
         if hasattr(self, "plugin_config") and self.plugin_config:
@@ -204,53 +197,27 @@ class ActivePokeAction(BaseAction):
         return await self.napcat_get_user_id_by_name(target_name)
 
     async def get_ids(self):
-        """
-        通过poke_keywords决定戳目标，获取对应目标的user_id。
-        """
-        group_id = None
-        message = getattr(self, "message", None)
-        if message and hasattr(message, "message_info"):
-            group_id = getattr(getattr(message, "message_info", None), "group_id", None)
-        if (
-            group_id is None
-            and hasattr(self, "chat_stream")
-            and self.chat_stream
-            and hasattr(self.chat_stream, "group_id")
-        ):
-            group_id = getattr(self.chat_stream, "group_id", None)
-        if group_id is None and hasattr(self, "action_data"):
-            group_id = self.action_data.get("group_id", None)
-        if group_id is None and hasattr(self, "group_id") and self.group_id:
-            group_id = self.group_id
+        """私聊只使用会话对端。群聊在当前群内解析目标。"""
+        group = self.chat_stream.group_info
+        if group is None:
+            # 系统事件没有发送者。仅将路由用于投递，不回填 self.user_id。
+            if self.is_group:
+                return None, None
+            return getattr(self.chat_stream.user_info, "user_id", None), None
 
-        poke_keywords = None
-        if hasattr(self, "action_data"):
-            poke_keywords = self.action_data.get("poke_keywords", None)
-        if not poke_keywords:
-            # 没有关键词时用触发消息的发送者兜底，避免丢失 user_id
-            fallback_user_id = getattr(self, "user_id", None)
-            return fallback_user_id, group_id
+        group_id = str(group.group_id or "").strip()
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", group_id):
+            return None, None
+        keywords = str(self.action_data.get("poke_keywords") or "").strip()
+        if not keywords:
+            return self.user_id, group_id
+        if keywords.isdigit():
+            return keywords, group_id
 
-        # 通过poke_keywords匹配群聊上下文消息内容，获取发送者user_id
-        if poke_keywords.isdigit():
-            user_id = poke_keywords
-        else:
-            if group_id:
-                user_id = await self.napcat_get_user_id_from_group_history_by_msg(poke_keywords, group_id)
-                # 若未匹配到，则降级用群成员名单模糊匹配
-                if not user_id:
-                    user_id = await self.napcat_get_group_member_id_by_name(poke_keywords, group_id)
-            else:
-                user_id = await self.napcat_get_user_id_by_name(poke_keywords)
-            # group_id 仍为空时，仅在群聊上下文中尝试通过数据库群列表接口获取
-            # 私聊场景下不需要 group_id，跳过查找以避免 group_info 表不存在的报错
-            if not group_id and self.in_group:
-                group_id = await self.napcat_get_group_id_by_name(poke_keywords)
-
-        # Napcat未查到user_id时，降级用core属性
+        user_id = await self.napcat_get_user_id_from_group_history_by_msg(keywords, group_id)
         if not user_id:
-            user_id = getattr(self, "user_id", None)
-        return user_id, group_id
+            user_id = await self.napcat_get_group_member_id_by_name(keywords, group_id)
+        return user_id or self.user_id, group_id
 
     async def napcat_get_user_id_from_group_history_by_msg(self, poke_keywords, group_id):
         """
@@ -317,6 +284,10 @@ class ActivePokeAction(BaseAction):
 
         # 直接使用 self.plugin_config，不再获取插件实例
         user_id, group_id = await self.get_ids()
+        user_id = str(user_id or "").strip()
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", user_id):
+            logger.warning("active_poke 跳过发送，当前会话缺少有效的戳一戳目标")
+            return False, "无法确定有效的戳一戳目标"
         self_id = self.action_data.get("self_id", None)
         try:
             if self_id and str(user_id) == str(self_id):
@@ -329,8 +300,8 @@ class ActivePokeAction(BaseAction):
         if "user_id" in self.action_data:
             self.action_data["user_id"] = None
         if success:
-            logger.info(f"戳一戳操作成功: {result}")
-            return True, "戳一戳操作成功"
+            logger.info(f"戳一戳指令已提交: {result}")
+            return True, "戳一戳指令已提交，未确认平台执行结果"
         else:
             logger.error(f"戳一戳操作失败，返回内容: {result!r}")
             error_msg = f"戳一戳操作失败: {result.get('error_message', str(result)) if isinstance(result, dict) else str(result) or '未知错误'}"
@@ -383,11 +354,11 @@ class ActivePokeAction(BaseAction):
 
             if success:
                 if poke_debug:
-                    debug_msgs.append("戳一戳指令发送成功 (Adapter accepted)")
+                    debug_msgs.append("Core 发送接口返回成功")
                 return True, "\n".join(debug_msgs + ["Success"])
             else:
                 if poke_debug:
-                    debug_msgs.append("戳一戳指令发送失败 (Adapter rejected or failed)")
+                    debug_msgs.append("Core 发送接口返回失败")
                 return False, "\n".join(debug_msgs + ["Failed"])
 
         except Exception as e:
