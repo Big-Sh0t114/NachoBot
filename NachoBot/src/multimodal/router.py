@@ -387,8 +387,8 @@ class CoreMultimodalRouter:
         FULL requires eager local perception (9874) and the public TTS engine
         (9880). LITE intentionally has no local perception process, so only
         9880 is probed.
-        POTATO is a healthy text-only Core mode and requires neither model
-        component; the compatibility listener may exist but does not gate it.
+        POTATO supports remote perception but does not synthesize speech;
+        it requires neither local model component.
         """
 
         perception_required = self.profile.allows_local_perception
@@ -443,101 +443,102 @@ class CoreMultimodalRouter:
             VIDEO_UNDERSTAND_V1: "video",
         }[request.operation]
         attempts: list[str] = []
-        if self.profile is not RuntimeProfile.POTATO:
-            try:
-                from src.llm_models.exceptions import ModelAttemptFailed
-                from src.llm_models.model_client.base_client import APIResponse
-                from src.llm_models.utils_model import ModelCandidateUnavailable
+        # All profiles may use configured remote perception candidates. Only FULL
+        # may execute local candidates; POTATO still disables TTS independently.
+        try:
+            from src.llm_models.exceptions import ModelAttemptFailed
+            from src.llm_models.model_client.base_client import APIResponse
+            from src.llm_models.utils_model import ModelCandidateUnavailable
 
-                config, llm = self._request_for_task(task_name)
+            config, llm = self._request_for_task(task_name)
 
-                async def execute_candidate(model: Any, provider: Any, default_attempt: Any) -> Any:
-                    attempts.append(model.name)
-                    if not self._is_local_perception_provider(provider):
-                        response = await default_attempt()
-                        if not str(response.content or "").strip():
-                            raise ModelAttemptFailed(f"model '{model.name}' returned empty perception text")
-                        return response
-                    if not self.profile.allows_local_perception:
-                        raise ModelCandidateUnavailable("local perception disabled by runtime profile")
-                    try:
-                        capabilities = await self.local.health()
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        raise ModelAttemptFailed("local runtime unavailable", exc) from exc
-                    if not isinstance(capabilities, Mapping) or not self._component_ready(capabilities):
-                        raise ModelCandidateUnavailable("local runtime is not ready")
-                    operations = capabilities.get("operations")
-                    if not isinstance(operations, (list, tuple, set)) or request.operation not in operations:
-                        raise ModelCandidateUnavailable("local runtime does not provide the operation")
-                    loaded_models = capabilities.get("models")
-                    loaded_identifier = loaded_models.get(request.operation) if isinstance(loaded_models, Mapping) else None
-                    selected_identifier = getattr(model, "model_identifier", model.name)
-                    if str(loaded_identifier or "").casefold() != str(selected_identifier).casefold():
-                        raise ModelCandidateUnavailable("local runtime does not serve the selected model")
-                    try:
-                        result = await self.local.perceive(request)
-                        if not result.text.strip():
-                            raise RuntimeError("empty local perception text")
-                        return APIResponse(content=result.text)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        reason = getattr(exc, "reason", "inference_failure")
-                        raise ModelAttemptFailed(f"local perception {reason}", exc) from exc
+            async def execute_candidate(model: Any, provider: Any, default_attempt: Any) -> Any:
+                attempts.append(model.name)
+                if not self._is_local_perception_provider(provider):
+                    response = await default_attempt()
+                    if not str(response.content or "").strip():
+                        raise ModelAttemptFailed(f"model '{model.name}' returned empty perception text")
+                    return response
+                if not self.profile.allows_local_perception:
+                    raise ModelCandidateUnavailable("local perception disabled by runtime profile")
+                try:
+                    capabilities = await self.local.health()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    raise ModelAttemptFailed("local runtime unavailable", exc) from exc
+                if not isinstance(capabilities, Mapping) or not self._component_ready(capabilities):
+                    raise ModelCandidateUnavailable("local runtime is not ready")
+                operations = capabilities.get("operations")
+                if not isinstance(operations, (list, tuple, set)) or request.operation not in operations:
+                    raise ModelCandidateUnavailable("local runtime does not provide the operation")
+                loaded_models = capabilities.get("models")
+                loaded_identifier = loaded_models.get(request.operation) if isinstance(loaded_models, Mapping) else None
+                selected_identifier = getattr(model, "model_identifier", model.name)
+                if str(loaded_identifier or "").casefold() != str(selected_identifier).casefold():
+                    raise ModelCandidateUnavailable("local runtime does not serve the selected model")
+                try:
+                    result = await self.local.perceive(request)
+                    if not result.text.strip():
+                        raise RuntimeError("empty local perception text")
+                    return APIResponse(content=result.text)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    reason = getattr(exc, "reason", "inference_failure")
+                    raise ModelAttemptFailed(f"local perception {reason}", exc) from exc
 
-                if request.operation == AUDIO_TRANSCRIBE_V1:
-                    text, winner = await llm.generate_response_for_voice_with_model(
-                        request.data, candidate_executor=execute_candidate
-                    )
-                elif request.operation == IMAGE_DESCRIBE_V1:
-                    image_kwargs = dict(
-                        temperature=self._metadata_number(request.metadata, "temperature"),
-                        max_tokens=self._metadata_int(request.metadata, "max_tokens"),
-                        extra_params=self._extra_params(request.metadata),
-                        candidate_executor=execute_candidate,
-                    )
-                    if response_validator is not None:
-                        image_kwargs["response_validator"] = response_validator
-                    text, (_, winner, _) = await llm.generate_response_for_image(
-                        request.prompt,
-                        request.data,
-                        request.media_format or "png",
-                        **image_kwargs,
-                    )
-                else:
-                    text, (_, winner, _) = await llm.generate_response_for_video(
-                        request.prompt,
-                        request.data,
-                        request.media_format or "mp4",
-                        temperature=self._metadata_number(request.metadata, "temperature"),
-                        max_tokens=self._metadata_int(request.metadata, "max_tokens"),
-                        extra_params=self._extra_params(request.metadata),
-                        candidate_executor=execute_candidate,
-                    )
-                provider = config.get_provider(config.get_model_info(winner).api_provider)
-                backend = "local" if self._is_local_perception_provider(provider) else "remote"
-                result_text = str(text or "").strip()
-                if response_validator is not None:
-                    # The shared scheduler rejects this before accepting a
-                    # candidate. Keep an explicit guard so a legacy override
-                    # cannot turn an oversized validated value into truncation.
-                    if len(result_text) > MAX_TEXT_CHARS:
-                        response_validator(result_text)
-                else:
-                    result_text = result_text[:MAX_TEXT_CHARS]
-                return PerceptionResult(
-                    operation=request.operation,
-                    text=result_text,
-                    provider=backend,
-                    attempted=tuple(attempts),
-                    metadata={"model": winner, "task": task_name},
+            if request.operation == AUDIO_TRANSCRIBE_V1:
+                text, winner = await llm.generate_response_for_voice_with_model(
+                    request.data, candidate_executor=execute_candidate
                 )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("%s model group %s exhausted: %s", request.operation, task_name, type(exc).__name__)
+            elif request.operation == IMAGE_DESCRIBE_V1:
+                image_kwargs = dict(
+                    temperature=self._metadata_number(request.metadata, "temperature"),
+                    max_tokens=self._metadata_int(request.metadata, "max_tokens"),
+                    extra_params=self._extra_params(request.metadata),
+                    candidate_executor=execute_candidate,
+                )
+                if response_validator is not None:
+                    image_kwargs["response_validator"] = response_validator
+                text, (_, winner, _) = await llm.generate_response_for_image(
+                    request.prompt,
+                    request.data,
+                    request.media_format or "png",
+                    **image_kwargs,
+                )
+            else:
+                text, (_, winner, _) = await llm.generate_response_for_video(
+                    request.prompt,
+                    request.data,
+                    request.media_format or "mp4",
+                    temperature=self._metadata_number(request.metadata, "temperature"),
+                    max_tokens=self._metadata_int(request.metadata, "max_tokens"),
+                    extra_params=self._extra_params(request.metadata),
+                    candidate_executor=execute_candidate,
+                )
+            provider = config.get_provider(config.get_model_info(winner).api_provider)
+            backend = "local" if self._is_local_perception_provider(provider) else "remote"
+            result_text = str(text or "").strip()
+            if response_validator is not None:
+                # The shared scheduler rejects this before accepting a
+                # candidate. Keep an explicit guard so a legacy override
+                # cannot turn an oversized validated value into truncation.
+                if len(result_text) > MAX_TEXT_CHARS:
+                    response_validator(result_text)
+            else:
+                result_text = result_text[:MAX_TEXT_CHARS]
+            return PerceptionResult(
+                operation=request.operation,
+                text=result_text,
+                provider=backend,
+                attempted=tuple(attempts),
+                metadata={"model": winner, "task": task_name},
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("%s model group %s exhausted: %s", request.operation, task_name, type(exc).__name__)
         return PerceptionResult(
             operation=request.operation,
             text=_failure_text(request.operation),
