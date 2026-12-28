@@ -125,7 +125,7 @@ uv run python main.py
 | --- | --- |
 | `launchbot.bat` | Core 选择本地多模态运行时；本地失败后回退远端 API；使用 9880 TTS 引擎 |
 | `launchbot_lite.bat` | Core 的感知走远端 API；使用 9880 TTS 引擎 |
-| `launchbot_potato.bat` | Core 固定输出纯文本，不请求本地感知或 TTS |
+| `launchbot_potato.bat` | Core 感知走已配置的远端 API，输出文本回复，不请求本地感知或 TTS |
 
 TTS 已由 [Multimodal Adapter](../NachoBot-Multimodal-Adapter/README.md) 的托管运行时负责，不再要求用户准备独立 GPT-SoVITS 或 VoxCPM 客户端目录。首次启动会优先复用本地缓存，缺少的运行时和模型再按配置下载。
 
